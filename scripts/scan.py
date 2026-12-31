@@ -39,15 +39,26 @@ def scan_manager(manager):
         raise ValueError("No 13F-HR reporting periods.")
     used, quarters = {}, []
     for group in groups:
-        # Only the last original or restatement, and supplements thereafter, matter.
-        # Amendment type is on the SEC cover; validate each accession once.
+        # Walk newest to oldest; stop at the latest original or restatement.
+        # Superseded invalid originals must not block a valid corrective restatement.
         filings = []
-        for r in group:
+        for r in reversed(group):
             accession = r["accessionNumber"]
             item = cache.get(accession) or sec.read_filing(cik, r)
             used[accession] = item
             filings.append(item)
-        q = sec.assemble_quarter(filings)
+            if item["form"] == "13F-HR" or item["amendmentType"] == "RESTATEMENT":
+                break
+        q = sec.assemble_quarter(list(reversed(filings)))
+        # The reviewed Duquesne filings in this period have apparent unit anomalies:
+        # the SEC form labels the values as dollars, but amounts per share appear
+        # consistent with a thousands convention. Do not infer or apply a multiplier.
+        if cik == "0001536411" and "2024-12-31" <= q["reportDate"] <= "2026-09-30":
+            q["warnings"].append("Duquesne's reported values appear unusually small relative to reported shares. "
+                                 "Possible source unit inconsistency; displayed as filed, not independently verified market values. "
+                                 "Do not rely on dollar amounts for valuation.")
+        for warning in q["warnings"]:
+            print(f"::warning::{warning}")
         quarters.append(q)
     for i, q in enumerate(quarters):
         prev = quarters[i+1] if i+1 < len(quarters) else None
