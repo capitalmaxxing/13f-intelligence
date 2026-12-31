@@ -1,58 +1,97 @@
 #!/usr/bin/env python3
-"""Refresh tracked 13F filings into GitHub Pages JSON; stdlib only."""
-import json, os, sys, time
+"""Refresh SEC data, with schema invalidation and explicit per-manager status."""
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import server
 
-ROOT=Path(__file__).resolve().parents[1]
-DATA=ROOT/'docs'/'data'
-DATA.mkdir(parents=True,exist_ok=True)
-LIMIT=int(os.getenv('MAX_QUARTERS','8'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import sec13f as sec
+DATA = ROOT / "docs" / "data"
+LIMIT = 8
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 def save(path, obj):
-    content=json.dumps(obj,ensure_ascii=False,separators=(',',':'))+'\n'
-    if not path.exists() or path.read_text()!=content:
-        path.write_text(content)
-        print('Updated',path.relative_to(ROOT))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    tmp.replace(path)
+
+def load(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+def scan_manager(manager):
+    cik = manager["cik"]
+    path = DATA / (cik + ".json")
+    old = load(path)
+    # Never reuse previously unverified / incorrectly scaled rows.
+    cache = old.get("filingCache", {}) if old.get("schemaVersion") == sec.SCHEMA_VERSION else {}
+    name, groups = sec.submissions(cik, LIMIT)
+    if not groups:
+        raise ValueError("No 13F-HR reporting periods.")
+    used, quarters = {}, []
+    for group in groups:
+        # Only the last original or restatement, and supplements thereafter, matter.
+        # Amendment type is on the SEC cover; validate each accession once.
+        filings = []
+        for r in group:
+            accession = r["accessionNumber"]
+            item = cache.get(accession) or sec.read_filing(cik, r)
+            used[accession] = item
+            filings.append(item)
+        q = sec.assemble_quarter(filings)
+        quarters.append(q)
+    for i, q in enumerate(quarters):
+        prev = quarters[i+1] if i+1 < len(quarters) else None
+        q["previousAvailable"] = bool(prev and sec.adjacent(q["reportDate"], prev["reportDate"]))
+        q["positions"] = sec.compare(q["holdings"], prev["holdings"] if q["previousAvailable"] else None)
+        q["positionCount"] = len(sec.aggregate(q["holdings"]))
+    # Preserve old fetchedAt when no holdings changed. Status file tracks each attempt.
+    changed = old.get("schemaVersion") != sec.SCHEMA_VERSION or old.get("filings") != quarters
+    if changed:
+        save(path, dict(schemaVersion=sec.SCHEMA_VERSION, cik=cik, name=name or manager["name"],
+                        fetchedAt=now(), filings=quarters, filingCache=used))
+    return changed, quarters[0]["reportDate"]
 
 def main():
-    if not os.getenv('SEC_USER_AGENT') or 'example.com' in os.getenv('SEC_USER_AGENT',''):
-        raise SystemExit('Set SEC_USER_AGENT to your real app name and contact email')
-    managers=json.loads((ROOT/'managers.json').read_text())
-    save(DATA/'managers.json',managers)
-    successes=0
+    sec.require_contact()
+    managers = json.loads((ROOT / "managers.json").read_text())
+    if len({m["cik"] for m in managers}) != len(managers):
+        raise ValueError("Duplicate manager CIK.")
+    save(DATA / "managers.json", managers)
+    statuses, changed = [], 0
     for m in managers:
-        cik=str(m['cik']).zfill(10)
-        dest=DATA/(cik+'.json')
-        old=json.loads(dest.read_text()) if dest.exists() else {}
         try:
-            name,rows=server.filings(cik)
-            rows=rows[:LIMIT]
-            if not rows: raise ValueError('No 13F-HR filings')
-            previous={q['accession']:q for q in old.get('filings',[]) if 'accession' in q}
-            collected=[]
-            for r in rows:
-                acc=r['accessionNumber']
-                if acc in previous:
-                    item=previous[acc]
-                else:
-                    holdings,url=server.holding_for(cik,r)
-                    item={'accession':acc,'reportDate':r.get('reportDate'),'filingDate':r.get('filingDate'),'form':r.get('form'),'xmlUrl':url,'holdings':holdings}
-                    print('Fetched',m['name'],r.get('reportDate'),acc)
-                    time.sleep(.2)
-                collected.append(item)
-            # Store raw holdings, compute changes in browser so all quarters work.
-            doc={'name':name or m['name'],'cik':cik,'fetchedAt':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'filings':collected}
-            # Avoid a git commit on every scan if filings are unchanged.
-            if old.get('filings')==collected and old.get('name')==doc['name']:
-                print('No new filings:',m['name'])
-            else:save(dest,doc)
-            successes+=1
+            if not re.fullmatch(r"\d{10}", m["cik"]):
+                raise ValueError("Invalid CIK.")
+            updated, period = scan_manager(m)
+            changed += int(updated)
+            statuses.append(dict(cik=m["cik"], status="ok", checkedAt=now(), reportDate=period, updated=updated))
+            print(f"{m['name']}: {'updated' if updated else 'no new filings'}")
         except Exception as e:
-            print('WARNING:',m['name'],str(e),file=sys.stderr)
-        time.sleep(.2)
-    if not successes:raise SystemExit('All SEC scans failed; preserving prior data')
-    print(f'Scanned {successes}/{len(managers)} managers')
+            # Do not expose contact headers or full exception payloads in public logs.
+            reason = str(e) if isinstance(e, (ValueError, sec.AccessBlocked)) else type(e).__name__
+            print(f"::warning::{m['name']}: {reason}")
+            statuses.append(dict(cik=m["cik"], status="failed", checkedAt=now(), reason=reason))
+    successes = sum(x["status"] == "ok" for x in statuses)
+    status = "ok" if successes == len(managers) and managers else "partial" if successes else "failed"
+    save(DATA / "status.json", dict(schemaVersion=sec.SCHEMA_VERSION, checkedAt=now(), status=status,
+                                   successful=successes, total=len(managers), managers=statuses))
+    summary = f"SEC scan: {status}; {successes}/{len(managers)} managers verified, {changed} updated."
+    print(summary)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary + "\n")
+    # Workflow commits status even when requests fail; then fails visibly.
+    return 0 if status == "ok" else 1
 
-if __name__=='__main__':main()
+if __name__ == "__main__":
+    raise SystemExit(main())
