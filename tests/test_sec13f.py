@@ -44,6 +44,30 @@ class SEC(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"reconciliation"):
             self.mock_filing(count=2)
 
+    def test_small_rounding_difference_preserved(self):
+        result = self.mock_filing(raw=101, total=100)
+        self.assertEqual(result["valueDifference"], 1)
+        self.assertEqual(result["holdings"][0]["value"], 101)
+        self.assertTrue(result["warnings"])
+        q = sec.assemble_quarter([result])
+        self.assertEqual(q["totalValue"], 101)
+        self.assertTrue(q["warnings"])
+        with self.assertRaisesRegex(ValueError, "reconciliation"):
+            self.mock_filing(raw=102, total=100)
+
+    def test_duquesne_rounding_case(self):
+        row = dict(accessionNumber="0001536411-26-000011", reportDate="2026-09-30",
+                   filingDate="2026-11-16", form="13F-HR", primaryDocument="primary_doc.xml")
+        index = json.dumps({"directory":{"item":[{"name":"primary_doc.xml"},{"name":"table.xml"}]}}).encode()
+        cover = b"<edgarSubmission><tableEntryTotal>65</tableEntryTotal><tableValueTotal>4470866</tableValueTotal></edgarSubmission>"
+        # Synthetic entries reproduce the publicly reported count and sums, not real holdings.
+        table = ("<informationTable>" + entry(4470803) + entry(1)*64 + "</informationTable>").encode()
+        with patch.object(sec, "fetch", side_effect=[index, cover, table]):
+            result = sec.read_filing("0001536411", row)
+        self.assertEqual(result["valueDifference"], 1)
+        self.assertEqual(result["reportedRows"], 65)
+        self.assertTrue(result["warnings"])
+
     def test_invalid_values_rejected(self):
         with self.assertRaises(ValueError):
             sec.parse_table(ET.fromstring("<informationTable>"+entry(-10)+"</informationTable>"))
@@ -92,6 +116,24 @@ class SEC(unittest.TestCase):
                 changed,_=scan.scan_manager(m)
                 self.assertFalse(changed)
                 self.assertEqual(fetch.call_count,1)
+
+    def test_restatement_skips_bad_original_and_keeps_supplement(self):
+        with tempfile.TemporaryDirectory() as p, patch.object(scan,"DATA",Path(p)):
+            m={"name":"Scion example","cik":"0001649339"}
+            group=[{"accessionNumber":x} for x in ("bad-original","restated","supplement")]
+            def retrieve(cik, row):
+                acc=row["accessionNumber"]
+                if acc=="bad-original":
+                    raise ValueError("Original reported zero rows")
+                if acc=="restated":
+                    return filing("13F-HR/A","RESTATEMENT",[item(200)],acc)
+                return filing("13F-HR/A","NEW HOLDINGS",[item(40)],acc)
+            with patch.object(sec,"submissions",return_value=("Example",[group])), patch.object(sec,"read_filing",side_effect=retrieve) as fetch:
+                scan.scan_manager(m)
+                self.assertEqual([a.args[1]["accessionNumber"] for a in fetch.call_args_list], ["supplement","restated"])
+                q=scan.load(Path(p)/"0001649339.json")["filings"][0]
+                self.assertEqual(q["sourceAccessions"],["restated","supplement"])
+                self.assertEqual(q["totalValue"],240)
 
     def test_access_limit_stops_requests(self):
         opener=MagicMock()

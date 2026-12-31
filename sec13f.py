@@ -167,14 +167,26 @@ def read_filing(cik, row):
     multiplier = 1 if row["filingDate"] >= "2023-01-03" else 1000
     expected = integer(field(cover, "tableValueTotal")) * multiplier
     holdings = [h for root, _ in tables for h in parse_table(root, multiplier)]
-    if len(holdings) != count or sum(h["value"] for h in holdings) != expected:
-        raise ValueError("SEC information table failed row-count or value-total reconciliation.")
+    actual = sum(h["value"] for h in holdings)
+    # The cover and each line may have been independently rounded to the reporting unit.
+    # At most (n+1)/2 units of discrepancy is compatible with that rounding.
+    # Never accept a missing/extra row or a discrepancy outside this tight bound.
+    difference = actual - expected
+    tolerance = (count + 1) // 2 * multiplier
+    if len(holdings) != count or abs(difference) > tolerance:
+        raise ValueError(f"SEC reconciliation failed for {accession}: expected {count} rows / {expected}, "
+                         f"parsed {len(holdings)} rows / {actual}; difference {difference}, "
+                         f"rounding bound {tolerance}.")
+    warnings = []
+    if difference:
+        warnings.append(f"{accession}: line-item sum differs from filed summary by {difference:+,} reporting dollars; "
+                        "within the independent rounding bound. Values are preserved as filed.")
     amendment = field(cover, "amendmentType").upper()
     if row["form"] == "13F-HR/A" and amendment not in ("RESTATEMENT", "NEW HOLDINGS"):
         raise ValueError("Unknown amendment type; refusing incomplete snapshot.")
     return dict(accession=accession, reportDate=row["reportDate"], filingDate=row["filingDate"],
                 form=row["form"], amendmentType=amendment, holdings=holdings,
-                reportedTotal=expected, reportedRows=count,
+                reportedTotal=expected, reportedRows=count, valueDifference=difference, warnings=warnings,
                 xmlUrls=[url for _, url in tables],
                 filingUrl=base + accession + "-index.htm")
 
@@ -194,6 +206,7 @@ def assemble_quarter(filings):
     return {**{k: last[k] for k in ("accession", "reportDate", "filingDate", "form", "filingUrl")},
             "sourceAccessions": [x["accession"] for x in effective],
             "sources": [{k: x[k] for k in ("accession", "filingUrl", "reportedTotal", "reportedRows", "xmlUrls")} for x in effective],
+            "warnings": [w for x in effective for w in x.get("warnings", [])],
             "holdings": holdings, "totalValue": sum(h["value"] for h in holdings)}
 
 def position_key(h):
